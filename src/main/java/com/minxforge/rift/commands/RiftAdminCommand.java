@@ -5,7 +5,6 @@ import com.minxforge.rift.core.ConfigManager;
 import com.minxforge.rift.fx.VortexParticleEngine;
 import com.minxforge.rift.rift.RiftInstance;
 import com.minxforge.rift.rift.RiftManager;
-import com.minxforge.rift.rift.RiftState;
 import com.minxforge.rift.rift.RiftType;
 import org.bukkit.Location;
 import org.bukkit.command.Command;
@@ -17,7 +16,6 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -105,103 +103,55 @@ public final class RiftAdminCommand implements TabExecutor {
 
         RiftInstance rift = riftManager.spawnRift(type, base);
         if (rift == null) {
-            sender.sendMessage(configManager.format("<red>Could not spawn rift. Maximum active rifts (" + configManager.getMaxActiveRifts() + ") may have been reached.</red>"));
+            sender.sendMessage(configManager.format("<red>Could not spawn rift. Maximum active rifts (" + configManager.getMaxActiveRifts() + ") reached.</red>"));
             return;
         }
 
-        sender.sendMessage(configManager.format(
-                "<green>Spawned </green><white>" + rift.getType().name()
-                        + "</white><green> gate </green><aqua>#" + rift.getShortId()
-                        + "</aqua><green> at </green><white>"
-                        + base.getBlockX() + ", " + base.getBlockY() + ", " + base.getBlockZ()
-                        + "</white><green> (" + rift.getRemainingActiveSeconds() + "s).</green>"
-        ));
+        sender.sendMessage(configManager.format("<green>Spawned </green><white>" + type.getDisplayName()
+                + "</white><green> gate [</green><aqua>" + rift.getShortId() + "</aqua><green>].</green>"));
     }
 
     private void handleStop(CommandSender sender, String[] args) {
-        Collection<RiftInstance> active = new ArrayList<>(riftManager.getActiveRifts());
-        if (active.isEmpty()) {
-            sender.sendMessage(configManager.format("<yellow>There are no active dimensional rifts.</yellow>"));
+        if (args.length < 2 || "all".equalsIgnoreCase(args[1])) {
+            int stopped = riftManager.stopAllRifts();
+            sender.sendMessage(configManager.format("<yellow>Stopped </yellow><white>" + stopped + "</white><yellow> active rift gate(s).</yellow>"));
             return;
         }
 
-        if (args.length >= 2) {
-            String query = args[1].toLowerCase(Locale.ROOT);
-            RiftInstance matched = null;
-            for (RiftInstance rift : active) {
-                if (rift.getShortId().toLowerCase(Locale.ROOT).startsWith(query)
-                        || rift.getId().toString().toLowerCase(Locale.ROOT).startsWith(query)) {
-                    matched = rift;
-                    break;
-                }
-            }
-
-            if (matched == null) {
-                sender.sendMessage(configManager.format("<red>No active rift found matching ID: </red><white>" + args[1] + "</white>"));
-                return;
-            }
-
-            if (matched.getState() == RiftState.COLLAPSING || matched.getState() == RiftState.ENDED) {
-                sender.sendMessage(configManager.format("<yellow>Rift #" + matched.getShortId() + " is already collapsing or ended.</yellow>"));
-                return;
-            }
-
-            matched.setState(RiftState.COLLAPSING);
-            sender.sendMessage(configManager.format("<green>Initiated collapse for rift </green><aqua>#" + matched.getShortId() + "</aqua><green>.</green>"));
-            return;
-        }
-
-        int collapsed = 0;
-        for (RiftInstance rift : active) {
-            if (rift.getState() != RiftState.COLLAPSING && rift.getState() != RiftState.ENDED) {
-                rift.setState(RiftState.COLLAPSING);
-                collapsed++;
-            }
-        }
-
-        if (collapsed == 0) {
-            sender.sendMessage(configManager.format("<yellow>All active rifts are already collapsing.</yellow>"));
+        String targetId = args[1];
+        if (riftManager.stopRift(targetId)) {
+            sender.sendMessage(configManager.format("<green>Stopped rift gate </green><aqua>" + targetId + "</aqua><green>.</green>"));
         } else {
-            sender.sendMessage(configManager.format("<green>Initiated collapse for </green><white>" + collapsed + "</white><green> active rift(s).</green>"));
+            sender.sendMessage(configManager.format("<red>No active rift found matching ID: </red><white>" + targetId + "</white>"));
         }
     }
 
     private void handleList(CommandSender sender) {
-        Collection<RiftInstance> active = riftManager.getActiveRifts();
-        if (active.isEmpty()) {
-            sender.sendMessage(configManager.format("<yellow>There are no active dimensional rifts.</yellow>"));
+        Collection<RiftInstance> rifts = riftManager.getActiveRifts();
+        if (rifts.isEmpty()) {
+            sender.sendMessage(configManager.format("<gray>There are currently no active rift gates.</gray>"));
             return;
         }
 
-        sender.sendMessage(configManager.format("<gold>Active Rifts (" + active.size() + "/" + configManager.getMaxActiveRifts() + "):</gold>"));
-        for (RiftInstance rift : active) {
+        sender.sendMessage(configManager.format("<aqua>Active Rift Gates (" + rifts.size() + "):</aqua>"));
+        for (RiftInstance rift : rifts) {
             Location loc = rift.getGateLocation();
             String worldName = loc.getWorld() != null ? loc.getWorld().getName() : "unknown";
-            int remaining = rift.getState() == RiftState.COLLAPSING
-                    ? rift.getRemainingCollapseSeconds()
-                    : rift.getRemainingActiveSeconds();
-
-            sender.sendMessage(configManager.format(
-                    "<dark_gray>-</dark_gray> <aqua>#" + rift.getShortId() + "</aqua> "
-                            + "<white>" + rift.getType().name() + "</white> "
-                            + "<gray>[" + rift.getState().getDisplayName() + "]</gray> "
-                            + "<dark_gray>@</dark_gray> <white>" + worldName + " "
-                            + loc.getBlockX() + ", " + loc.getBlockY() + ", " + loc.getBlockZ() + "</white> "
-                            + "<gray>(" + remaining + "s)</gray>"
-            ));
+            sender.sendMessage(configManager.format("<dark_gray>- </dark_gray><aqua>[" + rift.getShortId() + "]</aqua> "
+                    + "<white>" + rift.getType().getDisplayName() + "</white> "
+                    + "<gray>(" + rift.getState().getDisplayName() + ", " + rift.getRemainingActiveSeconds() + "s) @ "
+                    + worldName + " " + loc.getBlockX() + ", " + loc.getBlockY() + ", " + loc.getBlockZ() + "</gray>"));
         }
     }
 
     private void handleReload(CommandSender sender) {
         configManager.load();
-        vortexParticleEngine.stop();
         vortexParticleEngine.start();
-        riftManager.start();
-        sender.sendMessage(configManager.format("<green>MinxRift configuration and visual tasks reloaded.</green>"));
+        sender.sendMessage(configManager.format("<green>MinxRift configuration reloaded.</green>"));
     }
 
     private void sendUsage(CommandSender sender) {
-        sender.sendMessage(configManager.format("<yellow>Usage: /riftadmin spawn|stop|list|reload</yellow>"));
+        sender.sendMessage(configManager.format("<yellow>Usage: /riftadmin <spawn <rank>|stop [id|all]|list|reload></yellow>"));
     }
 
     @Override
@@ -217,30 +167,36 @@ public final class RiftAdminCommand implements TabExecutor {
 
         if (args.length == 1) {
             String prefix = args[0].toLowerCase(Locale.ROOT);
-            return SUBCOMMANDS.stream()
-                    .filter(s -> s.startsWith(prefix))
-                    .toList();
+            List<String> matches = new ArrayList<>();
+            for (String sub : SUBCOMMANDS) {
+                if (sub.startsWith(prefix)) {
+                    matches.add(sub);
+                }
+            }
+            return matches;
         }
 
         if (args.length == 2) {
             String sub = args[0].toLowerCase(Locale.ROOT);
             String prefix = args[1].toLowerCase(Locale.ROOT);
+            List<String> matches = new ArrayList<>();
             if ("spawn".equals(sub)) {
-                return Arrays.stream(RiftType.values())
-                        .map(Enum::name)
-                        .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(prefix))
-                        .toList();
-            }
-            if ("stop".equals(sub)) {
-                List<String> ids = new ArrayList<>();
-                for (RiftInstance rift : riftManager.getActiveRifts()) {
-                    String shortId = rift.getShortId();
-                    if (shortId.toLowerCase(Locale.ROOT).startsWith(prefix)) {
-                        ids.add(shortId);
+                for (RiftType type : RiftType.values()) {
+                    if (type.name().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                        matches.add(type.name());
                     }
                 }
-                return ids;
+            } else if ("stop".equals(sub)) {
+                if ("all".startsWith(prefix)) {
+                    matches.add("all");
+                }
+                for (RiftInstance rift : riftManager.getActiveRifts()) {
+                    if (rift.getShortId().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                        matches.add(rift.getShortId());
+                    }
+                }
             }
+            return matches;
         }
 
         return Collections.emptyList();
