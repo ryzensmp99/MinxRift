@@ -1,6 +1,6 @@
 # ============================================================
 #  MinxRift - Living Dimensional Gate & Dungeon Engine
-#  Phase 1 Configuration (Paper 1.21+)
+#  Phase 2 Configuration (Paper 1.21+)
 # ============================================================
 
 messages:
@@ -9,6 +9,7 @@ messages:
 
 dimension:
   world-name: "minxrift_dungeons"
+  abyss-world-name: "minxrift_abyss"
   arena-spacing: 256
   arena-base-y: 64
 
@@ -20,6 +21,7 @@ gates:
   spawning-duration-seconds: 5
   boss-phase-threshold-ratio: 0.35
   collapsing-duration-seconds: 10
+  keystone-craft-limit: 12
   durations:
     E_RANK: 240
     C_RANK: 300
@@ -28,7 +30,8 @@ gates:
     S_RANK_RED_GATE: 540
 
 particles:
-  view-distance: 64.0
+  view-distance: 48.0
+  ore-view-distance: 28.0
   helix-strands: 2
   ring-points: 28
 
@@ -37,3 +40,16 @@ natural-spawns:
   interval-seconds: 600
   world: "world"
   radius: 500
+
+ores:
+  enabled: true
+  ruined-portal-chance: 0.008
+  infinity-ore-chance: 0.0001
+
+end-bosses:
+  enabled: true
+  respawn-seconds: 600
+  warning-distance: 38.0
+
+shop:
+  infinity-ore-cost: 5000
