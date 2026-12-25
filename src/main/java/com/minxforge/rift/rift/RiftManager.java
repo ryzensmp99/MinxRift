@@ -3,6 +3,7 @@ package com.minxforge.rift.rift;
 import com.minxforge.rift.MinxRift;
 import com.minxforge.rift.core.ConfigManager;
 import com.minxforge.rift.core.DatabaseManager;
+import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
@@ -10,8 +11,6 @@ import net.kyori.adventure.title.Title;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
 import org.bukkit.Location;
-import org.bukkit.NamespacedKey;
-import org.bukkit.Registry;
 import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
@@ -38,10 +37,12 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 
 public final class RiftManager implements Listener {
@@ -55,6 +56,14 @@ public final class RiftManager implements Listener {
     private final Map<UUID, RiftInstance> activeRifts = new LinkedHashMap<>();
     private final Map<UUID, Long> portalCooldowns = new HashMap<>();
     private final Map<UUID, Location> pendingReturns = new HashMap<>();
+    private final Map<UUID, UUID> playerToRift = new HashMap<>();
+    private final Map<UUID, Location> playerReturnLocations = new HashMap<>();
+    private final Map<UUID, UUID> riftHolograms = new HashMap<>();
+    private final Map<UUID, UUID> riftBosses = new HashMap<>();
+    private final Map<UUID, List<UUID>> riftMinions = new HashMap<>();
+    private final Map<UUID, Boolean> bossSpawnedFlags = new HashMap<>();
+    private final Map<UUID, BossBar> riftBossBars = new HashMap<>();
+    private final Map<UUID, Set<UUID>> riftBossBarViewers = new HashMap<>();
 
     private BukkitTask lifecycleTask;
     private BukkitTask proximityTask;
@@ -90,6 +99,28 @@ public final class RiftManager implements Listener {
         }
     }
 
+    public void shutdown() {
+        stopTasks();
+        List<RiftInstance> copy = new ArrayList<>(activeRifts.values());
+        for (RiftInstance rift : copy) {
+            endRift(rift, true);
+        }
+        activeRifts.clear();
+        portalCooldowns.clear();
+        playerToRift.clear();
+        playerReturnLocations.clear();
+        riftHolograms.clear();
+        riftBosses.clear();
+        riftMinions.clear();
+        bossSpawnedFlags.clear();
+        riftBossBars.clear();
+        riftBossBarViewers.clear();
+    }
+
+    public Collection<RiftInstance> getActiveRifts() {
+        return Collections.unmodifiableCollection(activeRifts.values());
+    }
+
     public RiftInstance spawnRift(RiftType type, Location requestedLocation) {
         if (type == null || requestedLocation == null || requestedLocation.getWorld() == null) {
             return null;
@@ -115,267 +146,241 @@ public final class RiftManager implements Listener {
         );
 
         dungeonManager.buildArena(rift);
-        spawnHologram(rift);
 
         activeRifts.put(rift.getId(), rift);
-        databaseManager.recordRiftStart(rift);
+        bossSpawnedFlags.put(rift.getId(), Boolean.FALSE);
+        riftMinions.put(rift.getId(), new ArrayList<>());
+        riftBossBarViewers.put(rift.getId(), new HashSet<>());
+        riftBossBars.put(rift.getId(), BossBar.bossBar(
+                buildBossBarTitle(rift),
+                1.0f,
+                type.getBarColor(),
+                BossBar.Overlay.NOTCHED_10
+        ));
 
-        World gateWorld = gateLoc.getWorld();
-        if (gateWorld != null) {
-            gateWorld.playSound(gateLoc, Sound.BLOCK_END_PORTAL_SPAWN, 1.4f, type == RiftType.S_RANK_RED_GATE ? 0.6f : 1.0f);
+        spawnHologram(rift);
+
+        World world = gateLoc.getWorld();
+        if (world != null) {
+            world.playSound(gateLoc, Sound.BLOCK_END_PORTAL_SPAWN, 1.5f, 0.8f);
         }
 
-        if (configManager.isBroadcastGateEvents()) {
-            String coords = String.format("%d, %d, %d", gateLoc.getBlockX(), gateLoc.getBlockY(), gateLoc.getBlockZ());
-            String worldName = gateWorld != null ? gateWorld.getName() : "world";
-            Bukkit.broadcast(configManager.format(
-                    "<white>A </white><bold>" + rankTag(type) + "</bold><white> has manifested at </white>"
-                            + "<aqua>" + coords + "</aqua><gray> (" + worldName + ")</gray><white>!</white>"
-            ));
+        if (plugin.getConfig().getBoolean("messages.broadcast-gate-events", true)) {
+            Component msg = configManager.format("<gray>A </gray>"
+                    + "<white>" + type.getDisplayName() + "</white>"
+                    + "<gray> has manifested at </gray>"
+                    + "<aqua>" + gateLoc.getBlockX() + ", " + gateLoc.getBlockY() + ", " + gateLoc.getBlockZ() + "</aqua>"
+                    + "<gray> in </gray><white>" + (world != null ? world.getName() : "unknown") + "</white><gray>.</gray>");
+            Bukkit.broadcast(msg);
         }
 
         return rift;
     }
 
-    private void spawnHologram(RiftInstance rift) {
-        Location gateLoc = rift.getGateLocation();
-        World world = gateLoc.getWorld();
-        if (world == null) {
-            return;
+    public boolean stopRift(String idOrPrefix) {
+        if (idOrPrefix == null || idOrPrefix.isBlank()) {
+            return false;
         }
-        Location holoLoc = gateLoc.clone().add(0.0, 3.2, 0.0);
-        TextDisplay display = world.spawn(holoLoc, TextDisplay.class, td -> {
-            td.text(rift.buildHologramText());
-            td.setBillboard(Display.Billboard.CENTER);
-            td.setShadowed(true);
-            td.setSeeThrough(false);
-            td.setDefaultBackground(false);
-            td.setBackgroundColor(Color.fromARGB(135, 10, 10, 22));
-            td.setPersistent(false);
-        });
-        rift.setHologramEntityId(display.getUniqueId());
+        String target = idOrPrefix.toLowerCase();
+        RiftInstance match = null;
+        for (RiftInstance rift : activeRifts.values()) {
+            if (rift.getId().toString().toLowerCase().startsWith(target)
+                    || rift.getShortId().toLowerCase().startsWith(target)) {
+                match = rift;
+                break;
+            }
+        }
+        if (match == null) {
+            return false;
+        }
+        endRift(match, false);
+        return true;
     }
 
-    private void updateHologram(RiftInstance rift) {
-        UUID holoId = rift.getHologramEntityId();
-        if (holoId == null) {
-            return;
+    public int stopAllRifts() {
+        List<RiftInstance> copy = new ArrayList<>(activeRifts.values());
+        for (RiftInstance rift : copy) {
+            endRift(rift, false);
         }
-        Entity entity = Bukkit.getEntity(holoId);
-        if (entity instanceof TextDisplay display) {
-            display.text(rift.buildHologramText());
-        }
-    }
-
-    private void removeHologram(RiftInstance rift) {
-        UUID holoId = rift.getHologramEntityId();
-        if (holoId == null) {
-            return;
-        }
-        Entity entity = Bukkit.getEntity(holoId);
-        if (entity != null) {
-            entity.remove();
-        }
-        rift.setHologramEntityId(null);
+        return copy.size();
     }
 
     private void tickRifts() {
-        if (configManager.isNaturalSpawnsEnabled() && activeRifts.size() < configManager.getMaxActiveRifts()) {
-            naturalSpawnTimerSeconds++;
-            if (naturalSpawnTimerSeconds >= configManager.getNaturalSpawnIntervalSeconds()) {
-                naturalSpawnTimerSeconds = 0;
-                tryNaturalSpawn();
-            }
+        handleNaturalSpawnTick();
+
+        if (activeRifts.isEmpty()) {
+            return;
         }
 
-        List<RiftInstance> snapshot = new ArrayList<>(activeRifts.values());
-        for (RiftInstance rift : snapshot) {
+        int spawningSeconds = configManager.getSpawningDurationSeconds();
+        double bossThreshold = Math.max(0.1, Math.min(0.85,
+                plugin.getConfig().getDouble("gates.boss-phase-threshold-ratio", 0.35)));
+
+        List<RiftInstance> toEnd = new ArrayList<>();
+
+        for (RiftInstance rift : new ArrayList<>(activeRifts.values())) {
             rift.incrementSecond();
 
             switch (rift.getState()) {
                 case SPAWNING -> {
-                    if (rift.getStateElapsedSeconds() >= rift.getSpawningDurationSeconds()) {
-                        transitionState(rift, RiftState.ACTIVE);
+                    if (rift.getRemainingActiveSeconds() > 0 && spawningSeconds <= 1) {
+                        activateRift(rift);
+                    } else if (shouldFinishSpawning(rift, spawningSeconds)) {
+                        activateRift(rift);
                     }
                 }
                 case ACTIVE -> {
-                    int remaining = rift.getRemainingActiveSeconds();
-                    int threshold = (int) Math.ceil(rift.getTotalDurationSeconds() * configManager.getBossPhaseThresholdRatio());
-                    if (remaining <= threshold) {
-                        transitionState(rift, RiftState.BOSS_PHASE);
+                    int total = Math.max(1, configManager.getDurationSeconds(rift.getType()));
+                    double ratio = (double) rift.getRemainingActiveSeconds() / (double) total;
+                    if (ratio <= bossThreshold && !Boolean.TRUE.equals(bossSpawnedFlags.get(rift.getId()))) {
+                        startBossPhase(rift);
+                    } else if (rift.getRemainingActiveSeconds() <= 0) {
+                        startCollapsing(rift, false);
                     }
                 }
                 case BOSS_PHASE -> {
-                    if (rift.isBossDefeated() || rift.getRemainingActiveSeconds() <= 0) {
-                        transitionState(rift, RiftState.COLLAPSING);
+                    if (rift.getRemainingActiveSeconds() <= 0) {
+                        startCollapsing(rift, false);
                     }
                 }
                 case COLLAPSING -> {
                     if (rift.getRemainingCollapseSeconds() <= 0) {
-                        endRift(rift);
-                        continue;
+                        toEnd.add(rift);
                     }
-                    playCollapsePulse(rift);
                 }
-                case ENDED -> {
-                    activeRifts.remove(rift.getId());
-                    continue;
-                }
+                case ENDED -> toEnd.add(rift);
             }
 
-            rift.refreshBossBar();
-            updateHologram(rift);
+            if (rift.getState().isActive()) {
+                rift.refreshBossBar();
+                updateRiftBossBar(rift);
+                updateHologram(rift);
+            }
+        }
+
+        for (RiftInstance rift : toEnd) {
+            endRift(rift, false);
         }
     }
 
-    private void transitionState(RiftInstance rift, RiftState nextState) {
-        rift.setState(nextState);
-        Location gateLoc = rift.getGateLocation();
-        World gateWorld = gateLoc.getWorld();
+    private final Map<UUID, Integer> spawningTicks = new HashMap<>();
 
-        switch (nextState) {
-            case ACTIVE -> {
-                if (gateWorld != null) {
-                    gateWorld.playSound(gateLoc, Sound.BLOCK_PORTAL_TRIGGER, 1.0f, 1.0f);
-                }
-            }
-            case BOSS_PHASE -> {
-                spawnRiftBoss(rift);
-                Title bossTitle = Title.title(
-                        Component.text("BOSS AWAKENED", NamedTextColor.RED, TextDecoration.BOLD),
-                        Component.text(rift.getType().getBossName(), rift.getType().getChatColor()),
-                        Title.Times.times(Duration.ofMillis(300), Duration.ofSeconds(2), Duration.ofMillis(600))
-                );
-                for (UUID uuid : rift.getParticipants()) {
-                    Player player = Bukkit.getPlayer(uuid);
-                    if (player != null && player.isOnline()) {
-                        player.showTitle(bossTitle);
-                        player.playSound(player.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.9f, 0.85f);
-                    }
-                }
-            }
-            case COLLAPSING -> {
-                if (gateWorld != null) {
-                    gateWorld.playSound(gateLoc, Sound.BLOCK_BEACON_DEACTIVATE, 1.2f, 0.6f);
-                }
-                Component msg = configManager.format(
-                        rift.isBossDefeated()
-                                ? "<green>Gate cleared! Collapsing in " + rift.getCollapsingDurationSeconds() + "s...</green>"
-                                : "<red>The dimensional gate is collapsing in " + rift.getCollapsingDurationSeconds() + "s! Evacuate!</red>"
-                );
-                for (UUID uuid : rift.getParticipants()) {
-                    Player player = Bukkit.getPlayer(uuid);
-                    if (player != null && player.isOnline()) {
-                        player.sendMessage(msg);
-                        player.playSound(player.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 0.8f, 0.7f);
-                    }
-                }
-            }
-            default -> {
-                // Handled by endRift()
-            }
+    private boolean shouldFinishSpawning(RiftInstance rift, int spawningSeconds) {
+        int elapsed = spawningTicks.getOrDefault(rift.getId(), 0) + 1;
+        spawningTicks.put(rift.getId(), elapsed);
+        return elapsed >= spawningSeconds;
+    }
+
+    private void activateRift(RiftInstance rift) {
+        spawningTicks.remove(rift.getId());
+        rift.setState(RiftState.ACTIVE);
+        spawnWaveMinions(rift, 3 + rift.getType().getTierLevel());
+        World world = rift.getGateLocation().getWorld();
+        if (world != null) {
+            world.playSound(rift.getGateLocation(), Sound.ENTITY_ENDERMAN_TELEPORT, 1.2f, 0.7f);
         }
     }
 
-    private void spawnRiftBoss(RiftInstance rift) {
-        if (rift.isBossSpawned()) {
+    private void startBossPhase(RiftInstance rift) {
+        bossSpawnedFlags.put(rift.getId(), Boolean.TRUE);
+        rift.setState(RiftState.BOSS_PHASE);
+        spawnRiftBoss(rift);
+        notifyParticipants(rift, configManager.format("<gold><bold>BOSS PHASE!</bold></gold> <yellow>"
+                + rift.getType().getBossName() + " has awakened!</yellow>"));
+    }
+
+    private void startCollapsing(RiftInstance rift, boolean cleared) {
+        if (rift.getState() == RiftState.COLLAPSING || rift.getState() == RiftState.ENDED) {
             return;
         }
-        Location center = rift.getDungeonCenterLocation();
-        if (center == null || center.getWorld() == null) {
+        rift.setState(RiftState.COLLAPSING);
+        if (cleared) {
+            notifyParticipants(rift, configManager.format("<green><bold>GATE CLEARED!</bold></green> <gray>Return to the pad before the rift collapses in "
+                    + configManager.getCollapsingDurationSeconds() + "s!</gray>"));
+        } else {
+            notifyParticipants(rift, configManager.format("<red><bold>GATE COLLAPSING!</bold></red> <gray>Evacuate within "
+                    + configManager.getCollapsingDurationSeconds() + "s!</gray>"));
+        }
+    }
+
+    private void endRift(RiftInstance rift, boolean immediateShutdown) {
+        if (rift.getState() == RiftState.ENDED) {
             return;
         }
-        World world = center.getWorld();
-        center.getChunk().load();
+        rift.setState(RiftState.ENDED);
+        activeRifts.remove(rift.getId());
+        spawningTicks.remove(rift.getId());
+        bossSpawnedFlags.remove(rift.getId());
 
-        RiftType type = rift.getType();
-        Entity spawned = world.spawnEntity(center, type.getBossEntityType());
-        if (spawned instanceof LivingEntity boss) {
-            boss.customName(Component.text(type.getBossName(), type.getChatColor(), TextDecoration.BOLD));
-            boss.setCustomNameVisible(true);
-            boss.setPersistent(false);
-            boss.setRemoveWhenFarAway(false);
-
-            applyMaxHealth(boss, type.getBossHealth());
-            boss.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, Integer.MAX_VALUE, 0, false, false));
-            boss.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, Integer.MAX_VALUE, 0, false, false));
-            if (type.getTierLevel() >= 3) {
-                boss.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, Integer.MAX_VALUE, Math.min(2, type.getTierLevel() - 3), false, false));
-            }
-            rift.setBossEntityId(boss.getUniqueId());
-            rift.setBossSpawned(true);
-        }
-
-        int minionCount = Math.min(4, 1 + type.getTierLevel() / 2);
-        EntityType minionType = type.getTierLevel() >= 4 ? EntityType.WITHER_SKELETON : EntityType.ZOMBIE;
-        for (int i = 0; i < minionCount; i++) {
-            double angle = (2.0 * Math.PI / minionCount) * i;
-            Location mLoc = center.clone().add(Math.cos(angle) * 4.5, 0.0, Math.sin(angle) * 4.5);
-            Entity minionEntity = world.spawnEntity(mLoc, minionType);
-            if (minionEntity instanceof LivingEntity minion) {
-                minion.customName(Component.text("Rift Guardian", NamedTextColor.GRAY));
-                minion.setCustomNameVisible(false);
-                minion.setPersistent(false);
-                minion.setRemoveWhenFarAway(false);
-                applyMaxHealth(minion, 24.0 + type.getTierLevel() * 10.0);
-                rift.addMinion(minion.getUniqueId());
-            }
-        }
+        removeHologram(rift);
+        despawnEntities(rift);
+        evacuateParticipants(rift, immediateShutdown);
+        clearBossBar(rift);
     }
 
-    private void applyMaxHealth(LivingEntity entity, double maxHealth) {
-        Attribute attribute = Registry.ATTRIBUTE.get(NamespacedKey.minecraft("max_health"));
-        if (attribute == null) {
-            attribute = Registry.ATTRIBUTE.get(NamespacedKey.minecraft("generic.max_health"));
+    private void handleNaturalSpawnTick() {
+        if (!plugin.getConfig().getBoolean("natural-spawns.enabled", false)) {
+            return;
         }
-        if (attribute != null) {
-            AttributeInstance instance = entity.getAttribute(attribute);
-            if (instance != null) {
-                instance.setBaseValue(maxHealth);
-                entity.setHealth(maxHealth);
-            }
+        int interval = Math.max(60, plugin.getConfig().getInt("natural-spawns.interval-seconds", 600));
+        naturalSpawnTimerSeconds++;
+        if (naturalSpawnTimerSeconds < interval) {
+            return;
         }
-    }
+        naturalSpawnTimerSeconds = 0;
 
-    private void playCollapsePulse(RiftInstance rift) {
-        for (UUID uuid : rift.getParticipants()) {
-            Player player = Bukkit.getPlayer(uuid);
-            if (player != null && player.isOnline()) {
-                player.playSound(player.getLocation(), Sound.BLOCK_PORTAL_AMBIENT, 0.6f, 0.6f);
-            }
+        if (activeRifts.size() >= configManager.getMaxActiveRifts()) {
+            return;
         }
+
+        String worldName = plugin.getConfig().getString("natural-spawns.world", "world");
+        World world = Bukkit.getWorld(worldName);
+        if (world == null || world.getPlayers().isEmpty()) {
+            return;
+        }
+
+        int radius = Math.max(50, plugin.getConfig().getInt("natural-spawns.radius", 500));
+        Location spawn = world.getSpawnLocation();
+        double angle = random.nextDouble() * Math.PI * 2.0;
+        double dist = 40.0 + random.nextDouble() * Math.max(10.0, radius - 40.0);
+        int x = (int) Math.round(spawn.getX() + Math.cos(angle) * dist);
+        int z = (int) Math.round(spawn.getZ() + Math.sin(angle) * dist);
+        int y = world.getHighestBlockYAt(x, z) + 1;
+
+        RiftType[] types = RiftType.values();
+        RiftType chosen = types[random.nextInt(types.length)];
+        spawnRift(chosen, new Location(world, x + 0.5, y, z + 0.5));
     }
 
     private void checkPortalProximity() {
         if (activeRifts.isEmpty()) {
             return;
         }
+
         long now = System.currentTimeMillis();
-        long cooldownMillis = configManager.getPortalCooldownSeconds() * 1000L;
-        double entryRadiusSq = configManager.getGateEntryRadius() * configManager.getGateEntryRadius();
-        double returnRadiusSq = configManager.getReturnPadRadius() * configManager.getReturnPadRadius();
+        double entryRadius = Math.max(1.2, plugin.getConfig().getDouble("gates.entry-radius", 2.5));
+        double entryRadiusSq = entryRadius * entryRadius;
+        double returnRadius = Math.max(1.2, plugin.getConfig().getDouble("gates.return-pad-radius", 2.4));
+        double returnRadiusSq = returnRadius * returnRadius;
 
         for (Player player : Bukkit.getOnlinePlayers()) {
-            UUID playerId = player.getUniqueId();
-            long lastUse = portalCooldowns.getOrDefault(playerId, 0L);
-            if (now - lastUse < cooldownMillis) {
+            Long cooldownUntil = portalCooldowns.get(player.getUniqueId());
+            if (cooldownUntil != null && now < cooldownUntil) {
                 continue;
             }
 
-            Location playerLoc = player.getLocation();
-            World playerWorld = playerLoc.getWorld();
-            if (playerWorld == null) {
-                continue;
-            }
-
-            if (dungeonManager.isDungeonWorld(playerWorld)) {
-                RiftInstance currentRift = findRiftByParticipant(playerId);
-                if (currentRift != null && currentRift.getDungeonSpawnLocation() != null) {
-                    Location pad = currentRift.getDungeonSpawnLocation();
-                    if (pad.getWorld() != null && pad.getWorld().equals(playerWorld)
-                            && pad.distanceSquared(playerLoc) <= returnRadiusSq && player.isSneaking()) {
-                        exitRift(player, currentRift, now);
-                    }
+            UUID currentRiftId = playerToRift.get(player.getUniqueId());
+            if (currentRiftId != null) {
+                RiftInstance rift = activeRifts.get(currentRiftId);
+                if (rift == null || !rift.getState().isActive()) {
+                    exitRift(player, null);
+                    continue;
+                }
+                Location returnPad = rift.getDungeonSpawnLocation();
+                if (returnPad != null && returnPad.getWorld() != null
+                        && returnPad.getWorld().equals(player.getWorld())
+                        && returnPad.distanceSquared(player.getLocation()) <= returnRadiusSq) {
+                    exitRift(player, rift);
                 }
                 continue;
             }
@@ -385,257 +390,359 @@ public final class RiftManager implements Listener {
                     continue;
                 }
                 Location gateLoc = rift.getGateLocation();
-                if (gateLoc.getWorld() == null || !gateLoc.getWorld().equals(playerWorld)) {
+                if (gateLoc.getWorld() == null || !gateLoc.getWorld().equals(player.getWorld())) {
                     continue;
                 }
-                if (gateLoc.distanceSquared(playerLoc) <= entryRadiusSq) {
-                    enterRift(player, rift, now);
+                if (gateLoc.distanceSquared(player.getLocation()) <= entryRadiusSq) {
+                    enterRift(player, rift);
                     break;
                 }
             }
         }
     }
 
-    private void enterRift(Player player, RiftInstance rift, long now) {
-        Location dest = rift.getDungeonSpawnLocation();
-        if (dest == null || dest.getWorld() == null) {
+    private void enterRift(Player player, RiftInstance rift) {
+        Location dungeonSpawn = rift.getDungeonSpawnLocation();
+        if (dungeonSpawn == null || dungeonSpawn.getWorld() == null) {
             return;
         }
-        Location returnLoc = player.getLocation().clone();
-        portalCooldowns.put(player.getUniqueId(), now);
-        dest.getChunk().load();
 
-        rift.addParticipant(player, returnLoc);
-        player.teleport(dest);
-        player.playSound(dest, Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.85f);
+        applyPortalCooldown(player);
+        playerReturnLocations.put(player.getUniqueId(), player.getLocation().clone());
+        playerToRift.put(player.getUniqueId(), rift.getId());
+
+        player.teleport(dungeonSpawn);
+        player.playSound(dungeonSpawn, Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.9f);
+        player.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 30, 0, false, false));
+
         player.showTitle(Title.title(
                 Component.text(rift.getType().getDisplayName(), rift.getType().getChatColor(), TextDecoration.BOLD),
-                Component.text("Sneak on the glowing pad to exit", NamedTextColor.GRAY),
-                Title.Times.times(Duration.ofMillis(250), Duration.ofSeconds(2), Duration.ofMillis(500))
+                Component.text("Defeat the guardian to clear the gate", NamedTextColor.GRAY),
+                Title.Times.times(Duration.ofMillis(300), Duration.ofMillis(1800), Duration.ofMillis(500))
         ));
 
-        databaseManager.recordPlayerEntry(player.getUniqueId(), player.getName());
-    }
-
-    private void exitRift(Player player, RiftInstance rift, long now) {
-        portalCooldowns.put(player.getUniqueId(), now);
-        Location returnLoc = rift.removeParticipant(player);
-        if (returnLoc == null || returnLoc.getWorld() == null) {
-            returnLoc = getFallbackSpawn();
-        }
-        player.teleport(returnLoc);
-        player.playSound(returnLoc, Sound.ENTITY_ENDERMAN_TELEPORT, 0.9f, 1.15f);
-        player.sendMessage(configManager.format("<gray>You have exited the dimensional gate.</gray>"));
-    }
-
-    public boolean stopRiftByPrefix(String shortIdPrefix) {
-        if (shortIdPrefix == null || shortIdPrefix.isBlank()) {
-            return false;
-        }
-        String lowered = shortIdPrefix.trim().toLowerCase();
-        for (RiftInstance rift : new ArrayList<>(activeRifts.values())) {
-            if (rift.getId().toString().toLowerCase().startsWith(lowered)) {
-                endRift(rift);
-                return true;
+        BossBar bar = riftBossBars.get(rift.getId());
+        if (bar != null) {
+            player.showBossBar(bar);
+            Set<UUID> viewers = riftBossBarViewers.get(rift.getId());
+            if (viewers != null) {
+                viewers.add(player.getUniqueId());
             }
         }
-        return false;
+
+        databaseManager.recordPlayerEntry(player.getUniqueId(), player.getName(), rift.getType());
     }
 
-    public int stopAllRifts() {
-        List<RiftInstance> snapshot = new ArrayList<>(activeRifts.values());
-        for (RiftInstance rift : snapshot) {
-            endRift(rift);
+    private void exitRift(Player player, RiftInstance rift) {
+        applyPortalCooldown(player);
+        UUID playerId = player.getUniqueId();
+        UUID previousRiftId = playerToRift.remove(playerId);
+        Location returnLoc = playerReturnLocations.remove(playerId);
+
+        if (returnLoc == null || returnLoc.getWorld() == null) {
+            World fallback = Bukkit.getWorlds().isEmpty() ? null : Bukkit.getWorlds().get(0);
+            returnLoc = fallback != null ? fallback.getSpawnLocation() : null;
         }
-        return snapshot.size();
+
+        if (returnLoc != null) {
+            player.teleport(returnLoc);
+            player.playSound(returnLoc, Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 1.15f);
+        }
+
+        UUID barRiftId = rift != null ? rift.getId() : previousRiftId;
+        if (barRiftId != null) {
+            BossBar bar = riftBossBars.get(barRiftId);
+            if (bar != null) {
+                player.hideBossBar(bar);
+            }
+            Set<UUID> viewers = riftBossBarViewers.get(barRiftId);
+            if (viewers != null) {
+                viewers.remove(playerId);
+            }
+        }
     }
 
-    public void endRift(RiftInstance rift) {
-        if (rift == null || rift.getState() == RiftState.ENDED) {
-            return;
+    private void evacuateParticipants(RiftInstance rift, boolean immediateShutdown) {
+        List<UUID> inside = new ArrayList<>();
+        for (Map.Entry<UUID, UUID> entry : playerToRift.entrySet()) {
+            if (rift.getId().equals(entry.getValue())) {
+                inside.add(entry.getKey());
+            }
         }
-        rift.setState(RiftState.ENDED);
-        activeRifts.remove(rift.getId());
-
-        // Evacuate all participants safely
-        for (UUID uuid : new ArrayList<>(rift.getParticipants())) {
-            Location returnLoc = rift.removeParticipantById(uuid);
+        for (UUID uuid : inside) {
             Player player = Bukkit.getPlayer(uuid);
             if (player != null && player.isOnline()) {
-                player.hideBossBar(rift.getBossBar());
-                Location safeDest = (returnLoc != null && returnLoc.getWorld() != null) ? returnLoc : getFallbackSpawn();
-                player.teleport(safeDest);
-                player.playSound(safeDest, Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.7f);
-                player.sendMessage(configManager.format("<gray>The </gray>" + rankTag(rift.getType()) + "<gray> has closed.</gray>"));
-            } else if (returnLoc != null) {
-                pendingReturns.put(uuid, returnLoc);
+                exitRift(player, rift);
+                if (!immediateShutdown) {
+                    player.sendMessage(configManager.format("<red>The dimensional gate has collapsed!</red>"));
+                }
+            } else {
+                Location ret = playerReturnLocations.remove(uuid);
+                playerToRift.remove(uuid);
+                if (ret != null) {
+                    pendingReturns.put(uuid, ret);
+                }
             }
         }
-
-        // Ensure no BossBar viewers remain attached
-        for (UUID viewerId : new ArrayList<>(rift.getBossBarViewers())) {
-            Player viewer = Bukkit.getPlayer(viewerId);
-            if (viewer != null && viewer.isOnline()) {
-                viewer.hideBossBar(rift.getBossBar());
-            }
-        }
-
-        removeHologram(rift);
-        removeRiftEntities(rift);
-        dungeonManager.clearArena(rift);
-        databaseManager.recordRiftEnd(rift);
     }
 
-    private void removeRiftEntities(RiftInstance rift) {
-        if (rift.getBossEntityId() != null) {
-            Entity boss = Bukkit.getEntity(rift.getBossEntityId());
+    private void applyPortalCooldown(Player player) {
+        int cooldownSec = Math.max(1, plugin.getConfig().getInt("gates.portal-cooldown-seconds", 3));
+        portalCooldowns.put(player.getUniqueId(), System.currentTimeMillis() + (cooldownSec * 1000L));
+    }
+
+    private void spawnWaveMinions(RiftInstance rift, int count) {
+        Location spawn = rift.getDungeonSpawnLocation();
+        if (spawn == null || spawn.getWorld() == null) {
+            return;
+        }
+        World world = spawn.getWorld();
+        List<UUID> minions = riftMinions.computeIfAbsent(rift.getId(), k -> new ArrayList<>());
+        EntityType minionType = switch (rift.getType()) {
+            case E_RANK -> EntityType.ZOMBIE;
+            case C_RANK -> EntityType.SKELETON;
+            case B_RANK -> EntityType.WITHER_SKELETON;
+            case A_RANK -> EntityType.BLAZE;
+            case S_RANK_RED_GATE -> EntityType.PIGLIN_BRUTE;
+        };
+
+        for (int i = 0; i < count; i++) {
+            double angle = (2.0 * Math.PI * i) / Math.max(1, count);
+            Location loc = spawn.clone().add(Math.cos(angle) * 6.0, 0.5, Math.sin(angle) * 6.0);
+            Entity entity = world.spawnEntity(loc, minionType);
+            if (entity instanceof LivingEntity living) {
+                living.customName(Component.text("Rift Minion", rift.getType().getChatColor()));
+                living.setCustomNameVisible(true);
+                living.setRemoveWhenFarAway(false);
+                minions.add(living.getUniqueId());
+            }
+        }
+    }
+
+    private void spawnRiftBoss(RiftInstance rift) {
+        Location spawn = rift.getDungeonSpawnLocation();
+        if (spawn == null || spawn.getWorld() == null) {
+            return;
+        }
+        Location bossLoc = spawn.clone().add(0, 0.5, 6);
+        Entity entity = spawn.getWorld().spawnEntity(bossLoc, rift.getType().getBossEntityType());
+        if (entity instanceof LivingEntity boss) {
+            boss.customName(Component.text(rift.getType().getBossName(), rift.getType().getChatColor(), TextDecoration.BOLD));
+            boss.setCustomNameVisible(true);
+            boss.setRemoveWhenFarAway(false);
+            AttributeInstance maxHealth = boss.getAttribute(Attribute.MAX_HEALTH);
+            if (maxHealth != null) {
+                maxHealth.setBaseValue(rift.getType().getBossHealth());
+                boss.setHealth(rift.getType().getBossHealth());
+            }
+            riftBosses.put(rift.getId(), boss.getUniqueId());
+        }
+    }
+
+    private void despawnEntities(RiftInstance rift) {
+        UUID bossId = riftBosses.remove(rift.getId());
+        if (bossId != null) {
+            Entity boss = Bukkit.getEntity(bossId);
             if (boss != null) {
                 boss.remove();
             }
-            rift.setBossEntityId(null);
         }
-        for (UUID minionId : rift.getMinionIds()) {
-            Entity minion = Bukkit.getEntity(minionId);
-            if (minion != null) {
-                minion.remove();
+        List<UUID> minions = riftMinions.remove(rift.getId());
+        if (minions != null) {
+            for (UUID minionId : minions) {
+                Entity minion = Bukkit.getEntity(minionId);
+                if (minion != null) {
+                    minion.remove();
+                }
             }
         }
-        rift.clearMinionIds();
     }
 
-    private void tryNaturalSpawn() {
-        World world = Bukkit.getWorld(configManager.getNaturalSpawnWorld());
+    private void spawnHologram(RiftInstance rift) {
+        Location holoLoc = rift.getGateLocation().clone().add(0.0, 2.8, 0.0);
+        World world = holoLoc.getWorld();
         if (world == null) {
             return;
         }
-        int radius = configManager.getNaturalSpawnRadius();
-        int x = random.nextInt(radius * 2 + 1) - radius;
-        int z = random.nextInt(radius * 2 + 1) - radius;
-        int y = world.getHighestBlockYAt(x, z) + 1;
-        Location loc = new Location(world, x + 0.5, y, z + 0.5);
-        RiftType[] types = RiftType.values();
-        RiftType chosen = types[random.nextInt(types.length)];
-        spawnRift(chosen, loc);
+        TextDisplay display = world.spawn(holoLoc, TextDisplay.class, entity -> {
+            entity.setBillboard(Display.Billboard.CENTER);
+            entity.setBackgroundColor(Color.fromARGB(160, 15, 15, 25));
+            entity.text(buildHologramText(rift));
+        });
+        riftHolograms.put(rift.getId(), display.getUniqueId());
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onEntityDeath(EntityDeathEvent event) {
-        UUID deadId = event.getEntity().getUniqueId();
-        for (RiftInstance rift : activeRifts.values()) {
-            if (deadId.equals(rift.getBossEntityId())) {
-                rift.setBossDefeated(true);
-                rift.setBossEntityId(null);
-
-                Title victoryTitle = Title.title(
-                        Component.text("RIFT CLEARED", NamedTextColor.GREEN, TextDecoration.BOLD),
-                        Component.text(rift.getType().getBossName() + " defeated!", NamedTextColor.GOLD),
-                        Title.Times.times(Duration.ofMillis(200), Duration.ofSeconds(3), Duration.ofMillis(600))
-                );
-
-                for (UUID visitorId : rift.getAllVisitors()) {
-                    Player visitor = Bukkit.getPlayer(visitorId);
-                    if (visitor != null && visitor.isOnline()) {
-                        visitor.showTitle(victoryTitle);
-                        visitor.playSound(visitor.getLocation(), Sound.BLOCK_END_PORTAL_SPAWN, 0.8f, 1.4f);
-                        databaseManager.recordPlayerClear(visitorId, visitor.getName(), rift.getType());
-                    }
-                }
-
-                if (configManager.isBroadcastGateEvents()) {
-                    Bukkit.broadcast(configManager.format(
-                            "<green>The </green>" + rankTag(rift.getType()) + "<green> has been cleared!</green>"
-                    ));
-                }
-                transitionState(rift, RiftState.COLLAPSING);
-                break;
-            }
-        }
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onPlayerQuit(PlayerQuitEvent event) {
-        Player player = event.getPlayer();
-        UUID uuid = player.getUniqueId();
-        portalCooldowns.remove(uuid);
-
-        RiftInstance rift = findRiftByParticipant(uuid);
-        if (rift != null) {
-            Location returnLoc = rift.removeParticipant(player);
-            if (returnLoc != null) {
-                pendingReturns.put(uuid, returnLoc);
-            }
-        }
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onPlayerJoin(PlayerJoinEvent event) {
-        Player player = event.getPlayer();
-        UUID uuid = player.getUniqueId();
-        Location pending = pendingReturns.remove(uuid);
-        if (pending != null && pending.getWorld() != null) {
-            Bukkit.getScheduler().runTask(plugin, () -> {
-                if (player.isOnline()) {
-                    player.teleport(pending);
-                }
-            });
+    private void updateHologram(RiftInstance rift) {
+        UUID holoId = riftHolograms.get(rift.getId());
+        if (holoId == null) {
             return;
         }
-        if (dungeonManager.isDungeonWorld(player.getWorld()) && findRiftByParticipant(uuid) == null) {
-            Location fallback = getFallbackSpawn();
-            Bukkit.getScheduler().runTask(plugin, () -> {
-                if (player.isOnline()) {
-                    player.teleport(fallback);
-                }
-            });
+        Entity entity = Bukkit.getEntity(holoId);
+        if (entity instanceof TextDisplay display) {
+            display.text(buildHologramText(rift));
         }
     }
 
-    @EventHandler(priority = EventPriority.HIGH)
+    private void removeHologram(RiftInstance rift) {
+        UUID holoId = riftHolograms.remove(rift.getId());
+        if (holoId != null) {
+            Entity entity = Bukkit.getEntity(holoId);
+            if (entity != null) {
+                entity.remove();
+            }
+        }
+    }
+
+    private Component buildHologramText(RiftInstance rift) {
+        return Component.text(rift.getType().getDisplayName(), rift.getType().getChatColor(), TextDecoration.BOLD)
+                .append(Component.newline())
+                .append(Component.text(rift.getState().getDisplayName(), rift.getState().getColor()))
+                .append(Component.text(" | ", NamedTextColor.DARK_GRAY))
+                .append(Component.text(formatTime(rift.getState() == RiftState.COLLAPSING
+                        ? rift.getRemainingCollapseSeconds()
+                        : rift.getRemainingActiveSeconds()), NamedTextColor.WHITE));
+    }
+
+    private Component buildBossBarTitle(RiftInstance rift) {
+        int seconds = rift.getState() == RiftState.COLLAPSING
+                ? rift.getRemainingCollapseSeconds()
+                : rift.getRemainingActiveSeconds();
+        return Component.text(rift.getType().getDisplayName() + " - " + rift.getState().getDisplayName() + " (" + formatTime(seconds) + ")",
+                rift.getType().getChatColor());
+    }
+
+    private void updateRiftBossBar(RiftInstance rift) {
+        BossBar bar = riftBossBars.get(rift.getId());
+        if (bar == null) {
+            return;
+        }
+        bar.name(buildBossBarTitle(rift));
+        float progress;
+        switch (rift.getState()) {
+            case SPAWNING -> {
+                progress = 1.0f;
+                bar.color(BossBar.Color.WHITE);
+            }
+            case ACTIVE -> {
+                int total = Math.max(1, configManager.getDurationSeconds(rift.getType()));
+                progress = (float) rift.getRemainingActiveSeconds() / (float) total;
+                bar.color(rift.getType().getBarColor());
+            }
+            case BOSS_PHASE -> {
+                int total = Math.max(1, configManager.getDurationSeconds(rift.getType()));
+                progress = (float) rift.getRemainingActiveSeconds() / (float) total;
+                bar.color(BossBar.Color.YELLOW);
+            }
+            case COLLAPSING -> {
+                int collapseTotal = Math.max(1, configManager.getCollapsingDurationSeconds());
+                progress = (float) rift.getRemainingCollapseSeconds() / (float) collapseTotal;
+                bar.color(BossBar.Color.RED);
+            }
+            default -> progress = 0.0f;
+        }
+        bar.progress(Math.max(0.0f, Math.min(1.0f, progress)));
+    }
+
+    private void clearBossBar(RiftInstance rift) {
+        BossBar bar = riftBossBars.remove(rift.getId());
+        Set<UUID> viewers = riftBossBarViewers.remove(rift.getId());
+        if (bar != null && viewers != null) {
+            for (UUID viewerId : viewers) {
+                Player player = Bukkit.getPlayer(viewerId);
+                if (player != null) {
+                    player.hideBossBar(bar);
+                }
+            }
+        }
+    }
+
+    private void notifyParticipants(RiftInstance rift, Component message) {
+        for (Map.Entry<UUID, UUID> entry : playerToRift.entrySet()) {
+            if (rift.getId().equals(entry.getValue())) {
+                Player player = Bukkit.getPlayer(entry.getKey());
+                if (player != null) {
+                    player.sendMessage(message);
+                }
+            }
+        }
+    }
+
+    private String formatTime(int totalSeconds) {
+        int clamped = Math.max(0, totalSeconds);
+        int minutes = clamped / 60;
+        int seconds = clamped % 60;
+        return String.format("%02d:%02d", minutes, seconds);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityDeath(EntityDeathEvent event) {
+        UUID deadId = event.getEntity().getUniqueId();
+        for (Map.Entry<UUID, UUID> entry : new ArrayList<>(riftBosses.entrySet())) {
+            if (deadId.equals(entry.getValue())) {
+                RiftInstance rift = activeRifts.get(entry.getKey());
+                riftBosses.remove(entry.getKey());
+                if (rift != null) {
+                    startCollapsing(rift, true);
+                }
+                return;
+            }
+        }
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        UUID playerId = player.getUniqueId();
+        portalCooldowns.remove(playerId);
+        UUID riftId = playerToRift.remove(playerId);
+        Location returnLoc = playerReturnLocations.remove(playerId);
+        if (riftId != null) {
+            BossBar bar = riftBossBars.get(riftId);
+            if (bar != null) {
+                player.hideBossBar(bar);
+            }
+            Set<UUID> viewers = riftBossBarViewers.get(riftId);
+            if (viewers != null) {
+                viewers.remove(playerId);
+            }
+            if (returnLoc != null) {
+                pendingReturns.put(playerId, returnLoc);
+            }
+        }
+    }
+
+    @EventHandler
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        Location pending = pendingReturns.remove(player.getUniqueId());
+        if (pending != null && pending.getWorld() != null) {
+            Bukkit.getScheduler().runTask(plugin, () -> player.teleport(pending));
+        } else if (dungeonManager.isDungeonWorld(player.getWorld())) {
+            World fallback = Bukkit.getWorlds().isEmpty() ? null : Bukkit.getWorlds().get(0);
+            if (fallback != null) {
+                Bukkit.getScheduler().runTask(plugin, () -> player.teleport(fallback.getSpawnLocation()));
+            }
+        }
+    }
+
+    @EventHandler
     public void onPlayerRespawn(PlayerRespawnEvent event) {
         Player player = event.getPlayer();
-        RiftInstance rift = findRiftByParticipant(player.getUniqueId());
-        if (rift != null) {
-            Location returnLoc = rift.removeParticipant(player);
-            event.setRespawnLocation(returnLoc != null && returnLoc.getWorld() != null ? returnLoc : getFallbackSpawn());
-        }
-    }
-
-    private RiftInstance findRiftByParticipant(UUID playerId) {
-        for (RiftInstance rift : activeRifts.values()) {
-            if (rift.getParticipants().contains(playerId)) {
-                return rift;
+        UUID playerId = player.getUniqueId();
+        if (dungeonManager.isDungeonWorld(event.getRespawnLocation().getWorld()) || playerToRift.containsKey(playerId)) {
+            UUID riftId = playerToRift.remove(playerId);
+            Location returnLoc = playerReturnLocations.remove(playerId);
+            if (riftId != null) {
+                BossBar bar = riftBossBars.get(riftId);
+                if (bar != null) {
+                    player.hideBossBar(bar);
+                }
+            }
+            if (returnLoc != null && returnLoc.getWorld() != null) {
+                event.setRespawnLocation(returnLoc);
+            } else if (!Bukkit.getWorlds().isEmpty()) {
+                event.setRespawnLocation(Bukkit.getWorlds().get(0).getSpawnLocation());
             }
         }
-        return null;
-    }
-
-    private Location getFallbackSpawn() {
-        for (World world : Bukkit.getWorlds()) {
-            if (!dungeonManager.isDungeonWorld(world)) {
-                return world.getSpawnLocation();
-            }
-        }
-        return Bukkit.getWorlds().getFirst().getSpawnLocation();
-    }
-
-    private String rankTag(RiftType type) {
-        return switch (type) {
-            case E_RANK -> "<gray>E-Rank Gate</gray>";
-            case C_RANK -> "<green>C-Rank Gate</green>";
-            case B_RANK -> "<aqua>B-Rank Gate</aqua>";
-            case A_RANK -> "<light_purple>A-Rank Gate</light_purple>";
-            case S_RANK_RED_GATE -> "<red>S-Rank Red Gate</red>";
-        };
-    }
-
-    public Collection<RiftInstance> getActiveRifts() {
-        return Collections.unmodifiableCollection(activeRifts.values());
-    }
-
-    public void shutdown() {
-        stopTasks();
-        stopAllRifts();
-        portalCooldowns.clear();
-        pendingReturns.clear();
     }
 }
