@@ -6,14 +6,22 @@ author: MinxForge
 description: Solo Leveling-inspired Living Dimensional Gate & Dungeon Engine
 
 commands:
+  rift:
+    description: Open MinxRift player menu, shop, leaderboards, active gates, or codex guide.
+    usage: /rift [shop|top|active|guide]
+    permission: minxrift.use
+    permission-message: "<red>You do not have permission to use MinxRift commands.</red>"
   riftadmin:
     description: Admin management commands for MinxRift dimensional gates.
-    usage: /riftadmin <spawn <rank>|stop [id]|list|reload>
-    aliases: [rift, ra]
+    usage: /riftadmin <spawn <rank>|stop [id]|list|reload|give <player> <item> [amount]|shards <player> <amount>>
+    aliases: [ra]
     permission: minxrift.admin
     permission-message: "<red>You do not have permission to manage dimensional rifts.</red>"
 
 permissions:
+  minxrift.use:
+    description: Allows using player MinxRift commands, shop, leaderboards, and guide.
+    default: true
   minxrift.admin:
-    description: Allows spawning, stopping, listing, and reloading MinxRift gates.
+    description: Allows spawning, stopping, listing, reloading, and managing MinxRift gates.
     default: op
