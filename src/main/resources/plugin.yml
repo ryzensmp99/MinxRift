@@ -1,5 +1,5 @@
 name: MinxRift
-version: '${project.version}'
+version: '1.5.0'
 main: com.minxforge.rift.MinxRift
 api-version: '1.21'
 author: MinxForge
@@ -7,8 +7,8 @@ description: Solo Leveling-inspired Living Dimensional Gate & Dungeon Engine
 
 commands:
   rift:
-    description: Open MinxRift player menu, shop, leaderboards, active gates, or codex guide.
-    usage: /rift [shop|top|active|guide]
+    description: View MinxRift version, active gates, schedule, or reload messages/config.
+    usage: /rift [active|schedule|version|reload]
     permission: minxrift.use
     permission-message: "<red>You do not have permission to use MinxRift commands.</red>"
   riftadmin:
