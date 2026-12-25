@@ -99,35 +99,40 @@ public final class DatabaseManager {
              Statement statement = connection.createStatement()) {
             statement.execute(riftHistoryTable);
             statement.execute(playerStatsTable);
-            migratePlayerStatsColumns(connection, statement);
+            migratePlayerStatsColumns(connection);
         } catch (SQLException ex) {
-            throw new IllegalStateException("Failed to initialize SQLite schema", ex);
+            throw new IllegalStateException("Failed to initialize database schema", ex);
         }
     }
 
-    private void migratePlayerStatsColumns(Connection connection, Statement statement) throws SQLException {
+    private void migratePlayerStatsColumns(Connection connection) throws SQLException {
         Set<String> existingColumns = new HashSet<>();
-        try (ResultSet rs = statement.executeQuery("PRAGMA table_info(player_rift_stats);")) {
+        try (Statement stmt = connection.createStatement();
+             ResultSet rs = stmt.executeQuery("PRAGMA table_info(player_rift_stats);")) {
             while (rs.next()) {
-                existingColumns.add(rs.getString("name").toLowerCase(Locale.ROOT));
+                String name = rs.getString("name");
+                if (name != null) {
+                    existingColumns.add(name.toLowerCase(Locale.ROOT));
+                }
             }
         }
 
-        addColumnIfMissing(statement, existingColumns, "rifts_entered", "INTEGER NOT NULL DEFAULT 0");
-        addColumnIfMissing(statement, existingColumns, "rifts_cleared", "INTEGER NOT NULL DEFAULT 0");
-        addColumnIfMissing(statement, existingColumns, "highest_rank", "TEXT NOT NULL DEFAULT 'E_RANK'");
-        addColumnIfMissing(statement, existingColumns, "kills", "INTEGER NOT NULL DEFAULT 0");
-        addColumnIfMissing(statement, existingColumns, "damage_dealt", "REAL NOT NULL DEFAULT 0");
-        addColumnIfMissing(statement, existingColumns, "shards", "INTEGER NOT NULL DEFAULT 0");
-        addColumnIfMissing(statement, existingColumns, "keystone_crafted", "INTEGER NOT NULL DEFAULT 0");
-        addColumnIfMissing(statement, existingColumns, "codex_given", "INTEGER NOT NULL DEFAULT 0");
-        addColumnIfMissing(statement, existingColumns, "last_seen", "INTEGER NOT NULL DEFAULT 0");
-    }
-
-    private void addColumnIfMissing(Statement statement, Set<String> existingColumns, String columnName, String definition)
-            throws SQLException {
-        if (!existingColumns.contains(columnName.toLowerCase(Locale.ROOT))) {
-            statement.execute("ALTER TABLE player_rift_stats ADD COLUMN " + columnName + " " + definition + ";");
+        try (Statement alter = connection.createStatement()) {
+            if (!existingColumns.contains("kills")) {
+                alter.execute("ALTER TABLE player_rift_stats ADD COLUMN kills INTEGER NOT NULL DEFAULT 0;");
+            }
+            if (!existingColumns.contains("damage_dealt")) {
+                alter.execute("ALTER TABLE player_rift_stats ADD COLUMN damage_dealt REAL NOT NULL DEFAULT 0;");
+            }
+            if (!existingColumns.contains("shards")) {
+                alter.execute("ALTER TABLE player_rift_stats ADD COLUMN shards INTEGER NOT NULL DEFAULT 0;");
+            }
+            if (!existingColumns.contains("keystone_crafted")) {
+                alter.execute("ALTER TABLE player_rift_stats ADD COLUMN keystone_crafted INTEGER NOT NULL DEFAULT 0;");
+            }
+            if (!existingColumns.contains("codex_given")) {
+                alter.execute("ALTER TABLE player_rift_stats ADD COLUMN codex_given INTEGER NOT NULL DEFAULT 0;");
+            }
         }
     }
 
@@ -139,35 +144,33 @@ public final class DatabaseManager {
     public Connection getConnection() throws SQLException {
         HikariDataSource ds = this.dataSource;
         if (ds == null || ds.isClosed()) {
-            throw new SQLException("Database connection pool is not initialized or has been closed.");
+            throw new SQLException("Database connection pool is not initialized.");
         }
         return ds.getConnection();
     }
 
-    public CompletableFuture<Void> recordRiftSpawn(RiftInstance rift) {
+    public void recordRiftStart(RiftInstance rift) {
         if (rift == null || !isReady()) {
-            return CompletableFuture.completedFuture(null);
+            return;
         }
-
+        Location gate = rift.getGateLocation();
+        String worldName = (gate != null && gate.getWorld() != null) ? gate.getWorld().getName() : "unknown";
+        double x = gate != null ? gate.getX() : 0.0;
+        double y = gate != null ? gate.getY() : 0.0;
+        double z = gate != null ? gate.getZ() : 0.0;
         String riftId = rift.getId().toString();
         String rankType = rift.getType().name();
-        Location loc = rift.getGateLocation();
-        String worldName = (loc != null && loc.getWorld() != null) ? loc.getWorld().getName() : "unknown";
-        double x = loc != null ? loc.getX() : 0.0;
-        double y = loc != null ? loc.getY() : 0.0;
-        double z = loc != null ? loc.getZ() : 0.0;
         String state = rift.getState().name();
-        int bossDefeated = rift.isBossDefeated() ? 1 : 0;
-        int totalVisitors = rift.getAllVisitors().size();
         long spawnedAt = rift.getCreatedAtMillis();
 
-        String sql = """
-                INSERT OR REPLACE INTO rift_history
-                    (rift_id, rank_type, world_name, x, y, z, state, boss_defeated, total_visitors, spawned_at, ended_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL);
-                """;
-
-        return asyncExecutor.runAsync(() -> {
+        asyncExecutor.execute(() -> {
+            String sql = """
+                    INSERT INTO rift_history (
+                        rift_id, rank_type, world_name, x, y, z, state, boss_defeated, total_visitors, spawned_at, ended_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL)
+                    ON CONFLICT(rift_id) DO UPDATE SET
+                        state = excluded.state;
+                    """;
             try (Connection connection = getConnection();
                  PreparedStatement ps = connection.prepareStatement(sql)) {
                 ps.setString(1, riftId);
@@ -177,150 +180,158 @@ public final class DatabaseManager {
                 ps.setDouble(5, y);
                 ps.setDouble(6, z);
                 ps.setString(7, state);
-                ps.setInt(8, bossDefeated);
-                ps.setInt(9, totalVisitors);
-                ps.setLong(10, spawnedAt);
+                ps.setLong(8, spawnedAt);
                 ps.executeUpdate();
             } catch (SQLException ex) {
-                plugin.getLogger().log(Level.WARNING, "Failed to record rift spawn for " + riftId, ex);
+                plugin.getLogger().log(Level.SEVERE, "Failed to record rift start for " + riftId, ex);
             }
         });
     }
 
-    public CompletableFuture<Void> recordRiftEnd(RiftInstance rift) {
+    public void recordRiftEnd(RiftInstance rift) {
         if (rift == null || !isReady()) {
-            return CompletableFuture.completedFuture(null);
+            return;
         }
-
         String riftId = rift.getId().toString();
-        String rankType = rift.getType().name();
-        Location loc = rift.getGateLocation();
-        String worldName = (loc != null && loc.getWorld() != null) ? loc.getWorld().getName() : "unknown";
-        double x = loc != null ? loc.getX() : 0.0;
-        double y = loc != null ? loc.getY() : 0.0;
-        double z = loc != null ? loc.getZ() : 0.0;
         String state = rift.getState().name();
         int bossDefeated = rift.isBossDefeated() ? 1 : 0;
         int totalVisitors = rift.getAllVisitors().size();
-        long spawnedAt = rift.getCreatedAtMillis();
         long endedAt = rift.getEndedAtMillis() > 0L ? rift.getEndedAtMillis() : System.currentTimeMillis();
 
-        String sql = """
-                INSERT INTO rift_history
-                    (rift_id, rank_type, world_name, x, y, z, state, boss_defeated, total_visitors, spawned_at, ended_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(rift_id) DO UPDATE SET
-                    state = excluded.state,
-                    boss_defeated = excluded.boss_defeated,
-                    total_visitors = excluded.total_visitors,
-                    ended_at = excluded.ended_at;
-                """;
-
-        return asyncExecutor.runAsync(() -> {
+        asyncExecutor.execute(() -> {
+            String sql = """
+                    UPDATE rift_history
+                    SET state = ?, boss_defeated = ?, total_visitors = ?, ended_at = ?
+                    WHERE rift_id = ?;
+                    """;
             try (Connection connection = getConnection();
                  PreparedStatement ps = connection.prepareStatement(sql)) {
-                ps.setString(1, riftId);
-                ps.setString(2, rankType);
-                ps.setString(3, worldName);
-                ps.setDouble(4, x);
-                ps.setDouble(5, y);
-                ps.setDouble(6, z);
-                ps.setString(7, state);
-                ps.setInt(8, bossDefeated);
-                ps.setInt(9, totalVisitors);
-                ps.setLong(10, spawnedAt);
-                ps.setLong(11, endedAt);
+                ps.setString(1, state);
+                ps.setInt(2, bossDefeated);
+                ps.setInt(3, totalVisitors);
+                ps.setLong(4, endedAt);
+                ps.setString(5, riftId);
                 ps.executeUpdate();
             } catch (SQLException ex) {
-                plugin.getLogger().log(Level.WARNING, "Failed to record rift end for " + riftId, ex);
+                plugin.getLogger().log(Level.SEVERE, "Failed to record rift end for " + riftId, ex);
             }
         });
     }
 
-    public CompletableFuture<Void> recordPlayerEntry(UUID playerId, String username) {
-        if (playerId == null || !isReady()) {
-            return CompletableFuture.completedFuture(null);
+    public void recordPlayerEntry(UUID uuid, String username, RiftType rank) {
+        if (uuid == null || !isReady()) {
+            return;
         }
-
-        String uuidStr = playerId.toString();
-        String safeName = username != null ? username : "Unknown";
+        String safeName = (username == null || username.isBlank()) ? uuid.toString() : username;
+        RiftType resolvedRank = rank != null ? rank : RiftType.E_RANK;
         long now = System.currentTimeMillis();
 
-        String sql = """
-                INSERT INTO player_rift_stats (uuid, username, rifts_entered, last_seen)
-                VALUES (?, ?, 1, ?)
-                ON CONFLICT(uuid) DO UPDATE SET
-                    username = excluded.username,
-                    rifts_entered = rifts_entered + 1,
-                    last_seen = excluded.last_seen;
-                """;
-
-        return asyncExecutor.runAsync(() -> {
-            try (Connection connection = getConnection();
-                 PreparedStatement ps = connection.prepareStatement(sql)) {
-                ps.setString(1, uuidStr);
-                ps.setString(2, safeName);
-                ps.setLong(3, now);
-                ps.executeUpdate();
-            } catch (SQLException ex) {
-                plugin.getLogger().log(Level.WARNING, "Failed to record rift entry for " + uuidStr, ex);
-            }
-        });
-    }
-
-    public CompletableFuture<Void> recordPlayerClear(UUID playerId, String username, RiftType rank) {
-        if (playerId == null || rank == null || !isReady()) {
-            return CompletableFuture.completedFuture(null);
-        }
-
-        String uuidStr = playerId.toString();
-        String safeName = username != null ? username : "Unknown";
-        long now = System.currentTimeMillis();
-
-        String selectSql = "SELECT highest_rank FROM player_rift_stats WHERE uuid = ?;";
-        String upsertSql = """
-                INSERT INTO player_rift_stats (uuid, username, rifts_cleared, highest_rank, last_seen)
-                VALUES (?, ?, 1, ?, ?)
-                ON CONFLICT(uuid) DO UPDATE SET
-                    username = excluded.username,
-                    rifts_cleared = rifts_cleared + 1,
-                    highest_rank = excluded.highest_rank,
-                    last_seen = excluded.last_seen;
-                """;
-
-        return asyncExecutor.runAsync(() -> {
+        asyncExecutor.execute(() -> {
             try (Connection connection = getConnection()) {
-                RiftType bestRank = rank;
-                try (PreparedStatement selectPs = connection.prepareStatement(selectSql)) {
-                    selectPs.setString(1, uuidStr);
-                    try (ResultSet rs = selectPs.executeQuery()) {
-                        if (rs.next()) {
-                            RiftType existing = RiftType.fromString(rs.getString("highest_rank"));
-                            if (existing != null && existing.ordinal() > bestRank.ordinal()) {
-                                bestRank = existing;
-                            }
-                        }
-                    }
-                }
-
-                try (PreparedStatement upsertPs = connection.prepareStatement(upsertSql)) {
-                    upsertPs.setString(1, uuidStr);
-                    upsertPs.setString(2, safeName);
-                    upsertPs.setString(3, bestRank.name());
-                    upsertPs.setLong(4, now);
-                    upsertPs.executeUpdate();
+                String currentRank = fetchHighestRank(connection, uuid);
+                String nextRank = selectHighestRank(currentRank, resolvedRank);
+                String sql = """
+                        INSERT INTO player_rift_stats (
+                            uuid, username, rifts_entered, rifts_cleared, highest_rank, last_seen
+                        ) VALUES (?, ?, 1, 0, ?, ?)
+                        ON CONFLICT(uuid) DO UPDATE SET
+                            username = excluded.username,
+                            rifts_entered = rifts_entered + 1,
+                            highest_rank = ?,
+                            last_seen = excluded.last_seen;
+                        """;
+                try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                    ps.setString(1, uuid.toString());
+                    ps.setString(2, safeName);
+                    ps.setString(3, nextRank);
+                    ps.setLong(4, now);
+                    ps.setString(5, nextRank);
+                    ps.executeUpdate();
                 }
             } catch (SQLException ex) {
-                plugin.getLogger().log(Level.WARNING, "Failed to record rift clear for " + uuidStr, ex);
+                plugin.getLogger().log(Level.SEVERE, "Failed to record rift entry for " + uuid, ex);
             }
         });
+    }
+
+    public void recordRiftEntry(UUID uuid, String username, RiftType rank) {
+        recordPlayerEntry(uuid, username, rank);
+    }
+
+    public void recordPlayerClear(UUID uuid, String username, RiftType rank) {
+        if (uuid == null || !isReady()) {
+            return;
+        }
+        String safeName = (username == null || username.isBlank()) ? uuid.toString() : username;
+        RiftType resolvedRank = rank != null ? rank : RiftType.E_RANK;
+        long now = System.currentTimeMillis();
+
+        asyncExecutor.execute(() -> {
+            try (Connection connection = getConnection()) {
+                String currentRank = fetchHighestRank(connection, uuid);
+                String nextRank = selectHighestRank(currentRank, resolvedRank);
+                String sql = """
+                        INSERT INTO player_rift_stats (
+                            uuid, username, rifts_entered, rifts_cleared, highest_rank, last_seen
+                        ) VALUES (?, ?, 0, 1, ?, ?)
+                        ON CONFLICT(uuid) DO UPDATE SET
+                            username = excluded.username,
+                            rifts_cleared = rifts_cleared + 1,
+                            highest_rank = ?,
+                            last_seen = excluded.last_seen;
+                        """;
+                try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                    ps.setString(1, uuid.toString());
+                    ps.setString(2, safeName);
+                    ps.setString(3, nextRank);
+                    ps.setLong(4, now);
+                    ps.setString(5, nextRank);
+                    ps.executeUpdate();
+                }
+            } catch (SQLException ex) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to record rift clear for " + uuid, ex);
+            }
+        });
+    }
+
+    public void recordPlayerClear(UUID uuid, RiftType rank) {
+        recordPlayerClear(uuid, null, rank);
+    }
+
+    public void recordRiftClear(UUID uuid, String username, RiftType rank) {
+        recordPlayerClear(uuid, username, rank);
+    }
+
+    public void recordRiftClear(UUID uuid, RiftType rank) {
+        recordPlayerClear(uuid, null, rank);
+    }
+
+    private String fetchHighestRank(Connection connection, UUID uuid) throws SQLException {
+        String sql = "SELECT highest_rank FROM player_rift_stats WHERE uuid = ?;";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, uuid.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getString("highest_rank");
+                }
+            }
+        }
+        return RiftType.E_RANK.name();
+    }
+
+    private String selectHighestRank(String existingRaw, RiftType candidate) {
+        RiftType existing = existingRaw != null ? RiftType.fromString(existingRaw) : null;
+        if (existing == null || candidate.ordinal() > existing.ordinal()) {
+            return candidate.name();
+        }
+        return existing.name();
     }
 
     public void shutdown() {
         HikariDataSource ds = this.dataSource;
-        this.dataSource = null;
         if (ds != null && !ds.isClosed()) {
             ds.close();
         }
+        this.dataSource = null;
     }
 }
