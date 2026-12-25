@@ -1,0 +1,33 @@
+prefix: "&5[MinxRift] &r"
+general:
+  reload-success: "&aMessages reloaded! (v{version})"
+  no-permission: "&cYou do not have permission to do that."
+  player-only: "&cOnly players can use this command."
+  invalid-usage: "&eUsage: {usage}"
+rift:
+  spawned: "&dA new Rift has opened at &f{x}, {y}, {z}&d!"
+  closed: "&7The Rift has collapsed."
+  entered: "&5You entered the Rift! Survive the waves."
+  portal-limit-reached: "&cYou have reached your max portal block limit ({max})."
+  portal-unbreakable: "&cRift portal blocks cannot be broken!"
+broadcasts:
+  enabled: true
+  rift-rank-upcoming: "&5[MinxRift] {rank} &eRift will open in &f{time} &eat &bX:{x}, Y:{y}, Z:{z}&e!"
+  rift-rank-opened: "&5[MinxRift] {rank} &d&lRift has OPENED at &bX:{x}, Y:{y}, Z:{z}&d&l!"
+  s-rank-alert: "&4&l[RED ALERT] &cAn S-Rank Rift is opening soon! All players prepare!"
+  boss-warning: "&4&l[WARNING] &c{boss} fight starts in &f{time} &cat &bX:{x}, Y:{y}, Z:{z}&c!"
+  boss-started: "&4&l[FIGHT] &c{boss} has appeared! Defeat it for huge rewards!"
+  title-warning-main: "&4&lWARNING!"
+  title-warning-sub: "{rank} &eRift/Boss starts in &f{time} &e(Lasts {duration}m)!"
+  title-started-main: "{rank} &d&lRIFT OPENED!"
+  title-started-sub: "&fEnds in &b{duration} minutes &f| X:{x}, Y:{y}, Z:{z}"
+  title-ending-soon-main: "&c&lENDING SOON!"
+  title-ending-soon-sub: "&eOnly &f{time} &eleft before the Rift closes!"
+  leaderboard-header: "&6&l=== Top Damage vs {boss} ==="
+  leaderboard-entry: "&e#{rank} &f{player} &7- &c{damage} DMG &a(+{shards} Shards)"
+  leaderboard-footer: "&6&l============================"
+  actionbar-damage: "&cDMG: &f{damage} &7| &eRank: &f#{rank}"
+rewards:
+  shards-received: "&a+{amount} Rift Shards!"
+  tablet-upgraded: "&bYour item has been upgraded to Tier {tier}!"
+  codex-received: "&dYou received the MinxRift Codex!"
